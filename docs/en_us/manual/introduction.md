@@ -1,6 +1,7 @@
 ---
 order: 6
 icon: mdi:information-outline
+description: What each M9A automated task does — starting the game, collecting from the Wilderness, daily tasks — and which options each one exposes.
 ---
 
 # Feature Introduction
@@ -30,8 +31,10 @@ Farm daily free Will Analysis attempts, including the following options:
 
 ## Smart Balanced Material Farming
 
-Detect the counts of 12 purple main-story materials in the warehouse, then automatically farm the optimal stage for the material with the lowest count. Options include:
+Farm materials: with "Depot maintain" enabled it tops up each material to its target amount; otherwise it farms whichever material you have the least of. Options include:
 
+- **Depot maintain**: master switch (off by default); the two settings below appear only when enabled
+    - **Participating materials**: tick the materials to top up and fill in each one's target amount and candy uses
 - **Consume Candy**: Automatically use candy
 - **Custom Combat Count**: Specify combat count. It will consume all stamina when disabled.
 - **Drop Statistics Report**: Report stage drop data
@@ -132,8 +135,6 @@ Leave the field empty to scroll to the bottom of the account list and switch to 
 
 - After switching, you can continue adding tasks for multi-account multi-configuration task execution
 - Currently only supports Official server
-- Only supports emulator environments with an actual unscaled resolution of 1280×720
-- The emulator DPI must be set to 240
 
 :::
 

@@ -4,15 +4,14 @@
             "name": "局外演绎：黄昏的音序",
             "label": "$Task.SeriesOfDusks",
             "entry": "SeriesOfDusks",
-            "option": [
-                "触媒选择",
-                "速刷模式",
-                "演绎难度"
-            ],
+            "description": "$Task.SeriesOfDusks.desc",
             "group": [
                 "standalone"
             ],
-            "description": "$Task.SeriesOfDusks.desc"
+            "option": [
+                "速刷模式",
+                "演绎难度"
+            ]
         }
     ],
     "option": {
@@ -22,8 +21,7 @@
             "cases": [
                 {
                     "name": "术式神灯",
-                    "label": "$Option.SeriesOfDusks.Catalyst.MagicLamp",
-                    "pipeline_override": {}
+                    "label": "$Option.SeriesOfDusks.Catalyst.MagicLamp"
                 },
                 {
                     "name": "石榴心血",
@@ -124,7 +122,7 @@
             "cases": [
                 {
                     "name": "No",
-                    "pipeline_override": {}
+                    "option": ["触媒选择"]
                 },
                 {
                     "name": "Yes",
