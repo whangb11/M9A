@@ -3,12 +3,17 @@ name: Bot
 # 一个 workflow 带两种任务：Issue 分析与 PR review。两者共用同一套工具链和评论通道，
 # 差别只在材料准备和 prompt 里的判据。
 #
-# 写权限与 agent 分开：`analyze` 只有读权限，`post` 才持有 GitHub App 的 installation token。
+# 每次真的开跑前都会先回一个 👀（`ack` job）—— 分析最长跑 45 分钟，这期间提问者只有这一个信号：
+# 被召唤时点在那条评论上，自动触发（新 bug、PR 推送）与手动派发点在 issue / PR 本体上。
+#
+# 写权限与 agent 分开：`analyze` 只有读权限，`post` 与 `ack` 才持有 GitHub App 的 installation token。
 # agent 读的是不可信的 Issue 正文和 diff，这样它就没有任何改 GitHub 的能力。
 #
-# 触发面：这个仓库自己的 PR 自动跑（草稿和 bot 提的除外），其余一律靠 `@M9ABot` 召唤。
-# fork 的 PR 必须走召唤 —— `pull_request` 事件在 fork 上拿不到 secret，跑起来 agent 连不上模型；
-# 而 `issue_comment` 始终在 base 仓库里执行，所以维护者一 @ 就能审。
+# 触发面：本仓库自己的 PR 自动跑（草稿和 bot 提的除外），fork 的 PR 也自动跑 —— 但走的是
+# `pull_request_target`（`pull_request` 在 fork 上拿不到 secret，agent 连不上模型），且只跟
+# opened / ready_for_review：那条路没有人工闸门，不该每推一次就烧掉一轮 45 分钟的分析。
+# 推了新提交想再审一轮，仍然靠在评论里 `@M9ABot` 召唤 —— `issue_comment` 始终在 base 仓库里执行，
+# 所以维护者一 @ 就能审。
 #
 # 发帖身份是 GitHub App，所以 `@M9ABot` 是一个真实账号：评论里 @ 它会被自动补全、渲染成链接
 # （App 的 slug 是小写的，触发匹配特意不区分大小写）。installation token 只有 1 小时有效期，
@@ -22,8 +27,15 @@ on:
     types: [labeled]
   issue_comment:
     types: [created]
+  # 同仓库的 PR 走这条：workflow 文件取自 merge ref，所以改 bot.yml 的 PR 能自测自己。
   pull_request:
     types: [opened, synchronize, ready_for_review]
+  # fork 的 PR 走这条：`pull_request` 在 fork 上拿不到任何 secret，而这条在 base 仓库的上下文里跑、
+  # workflow 文件取自默认分支（fork 改不动它）。只跟 opened / ready_for_review，不跟 synchronize ——
+  # 这条路没有人工闸门，一个刷提交的 fork PR 不该每推一次就烧掉一轮分析；想再审就 `@M9ABot`。
+  # 同一个 PR 会同时触发上面那两条，所以 `gate` 认来源、各接自己那一半。
+  pull_request_target:
+    types: [opened, ready_for_review]
   workflow_dispatch:
     inputs:
       number:
@@ -47,6 +59,9 @@ jobs:
       run: ${{ steps.decide.outputs.run }}
       target: ${{ steps.decide.outputs.target }}
       kind: ${{ steps.decide.outputs.kind }}
+      # 被召唤的那条评论的 id，只有真被召唤时才有值 —— 它回答的是「有哪条评论需要回执」。
+      # 别拿 `manual` 代替：`workflow_dispatch` 的 manual 也是 true，而那条路上没有评论可点。
+      comment: ${{ steps.decide.outputs.comment }}
       # 有人在等回答（`@M9ABot` 召唤、或手动派发）时为 true —— 那时「没什么要说的」必须说出来，
       # 不像自动触发那样可以沉默。
       manual: ${{ steps.decide.outputs.manual }}
@@ -62,6 +77,7 @@ jobs:
           target=""
           kind=""
           manual=false
+          comment=""
 
           case "$GITHUB_EVENT_NAME" in
             workflow_dispatch)
@@ -89,32 +105,65 @@ jobs:
               if printf '%s' "$body" | grep -qiF "$TRIGGER" && [ "$author" != "Bot" ]; then
                 run=true
                 manual=true
+                # 只在这条分支里填：它就是「这次是一次召唤」的判据本身，放在分支外面会让 `ack`
+                # 在一条只是提到 bot 又没触发的评论上也点上回执。
+                comment="$(jq -r '.comment.id' "$GITHUB_EVENT_PATH")"
               fi
               ;;
-            pull_request)
+            pull_request | pull_request_target)
               target="$(jq -r '.pull_request.number' "$GITHUB_EVENT_PATH")"
               kind=pr
-              # 只处理本仓库自己的 PR。fork 的 `pull_request` 运行拿不到任何 secret，agent 连模型都连不上；
-              # 在 PR 上召唤仍然可用，因为 `issue_comment` 在 base 仓库里执行。草稿要等
-              # `ready_for_review`，而 bot 提的 PR 只是依赖噪音，没人想读它的 diff。
+              # 两条触发器各接一半，而同一个 PR 两条都会触发，所以必须按来源分开认，否则同一个 PR 会被审
+              # 两遍：同仓库走 `pull_request`（workflow 文件取自 merge ref，改 bot.yml 的 PR 能自测自己），
+              # fork 走 `pull_request_target`（只有它在 fork 上拿得到 secret，且 workflow 取自默认分支）。
+              # 草稿要等 `ready_for_review`，而 bot 提的 PR 只是依赖噪音，没人想读它的 diff。
               same_repo="$(jq -r '.pull_request.head.repo.full_name == .pull_request.base.repo.full_name' "$GITHUB_EVENT_PATH")"
+              if [ "$GITHUB_EVENT_NAME" = "pull_request_target" ]; then want_repo=false; else want_repo=true; fi
+              action="$(jq -r '.action' "$GITHUB_EVENT_PATH")"
               draft="$(jq -r '.pull_request.draft' "$GITHUB_EVENT_PATH")"
               author="$(jq -r '.pull_request.user.type // ""' "$GITHUB_EVENT_PATH")"
-              if [ "$same_repo" = "true" ] && [ "$draft" = "false" ] && [ "$author" != "Bot" ]; then
+              # 草稿要等 `ready_for_review`，而 bot 提的 PR 只是依赖噪音，没人想读它的 diff。这两条同时
+              # 决定「这次够不够资格被审」和下面那句说明能不能说「对侧那轮会审」。
+              eligible=true
+              if [ "$draft" != "false" ] || [ "$author" = "Bot" ]; then
+                eligible=false
+              fi
+              if [ "$same_repo" = "$want_repo" ] && [ "$eligible" = "true" ]; then
                 run=true
               fi
-              # fork PR 被跳过时，在运行页上留一句为什么：`Analyze` 和 `Post` 都会 skipped，两个 job 都发
-              # 不出评论（fork 的 `pull_request` 运行没有任何 secret），而 step summary 不需要 secret。
-              if [ "$same_repo" != "true" ]; then
-                {
-                  echo "### fork PR 不自动审查 / Fork PR is not reviewed automatically"
-                  echo
-                  echo '`pull_request` 在 fork 上拿不到任何 secret，agent 连不上模型，所以这里直接跳过。'
-                  echo 'A `pull_request` run from a fork receives no repository secrets, so the agent cannot reach the model and this run is skipped.'
-                  echo
-                  echo "要审就在 PR 里评论 \`@M9ABot\`（\`issue_comment\` 在 base 仓库执行，secret 是齐的），或者手动派发 Bot workflow（number=$target、kind=pr）。"
-                  echo "To request a review, comment \`@M9ABot\` in the PR (\`issue_comment\` runs in the base repository, where the secrets are), or dispatch the Bot workflow manually (number=$target, kind=pr)."
-                } >> "$GITHUB_STEP_SUMMARY"
+              # 对侧那轮到底会不会开跑：够不够资格，且对侧接不接这个事件 —— 对侧是 `pull_request_target`
+              # 时它只跟 opened / ready_for_review，所以在 fork PR 的 `synchronize` 上根本没有对侧运行
+              # （对侧是 `pull_request` 时，本事件里它必然也会触发，不必再判）。
+              counterpart=false
+              if [ "$same_repo" != "$want_repo" ] && [ "$eligible" = "true" ]; then
+                if [ "$GITHUB_EVENT_NAME" != "pull_request" ] || [ "$action" = "opened" ] || [ "$action" = "ready_for_review" ]; then
+                  counterpart=true
+                fi
+              fi
+              # 让位的那条在运行页上留一句：`Analyze` / `Post` 都会 skipped，两个 job 都发不出评论，
+              # 而 step summary 不需要任何 secret。**只有对侧真的会开跑时才说「由它分析」** —— 否则这句
+              # 会把一次没审过的运行读成审过了，和它自己的目的正好相反。
+              if [ "$same_repo" != "$want_repo" ]; then
+                if [ "$counterpart" = "true" ]; then
+                  if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+                    echo "### fork PR 由同时触发的 \`pull_request_target\` 那轮分析" >> "$GITHUB_STEP_SUMMARY"
+                    echo "Fork PR: analysed by the \`pull_request_target\` run triggered alongside this one." >> "$GITHUB_STEP_SUMMARY"
+                  else
+                    echo "### 同仓库 PR 由同时触发的 \`pull_request\` 那轮分析（这条只接 fork）" >> "$GITHUB_STEP_SUMMARY"
+                    echo "Same-repo PR: analysed by the \`pull_request\` run triggered alongside this one (this \`pull_request_target\` run only takes forks)." >> "$GITHUB_STEP_SUMMARY"
+                  fi
+                else
+                  echo "### 这次不自动审查 / Not reviewed automatically" >> "$GITHUB_STEP_SUMMARY"
+                  if [ "$draft" != "false" ]; then
+                    echo "草稿 PR：转正式（ready_for_review）时会自动审 / Draft PR: reviewed once it is marked ready for review." >> "$GITHUB_STEP_SUMMARY"
+                  elif [ "$author" = "Bot" ]; then
+                    echo "bot 提的 PR 不审 / Pull requests opened by a bot are not reviewed." >> "$GITHUB_STEP_SUMMARY"
+                  else
+                    echo "fork PR 只在 opened / ready_for_review 各审一轮，这次推送不审 / Fork PRs are reviewed at opened and ready_for_review only, not on later pushes." >> "$GITHUB_STEP_SUMMARY"
+                  fi
+                  echo "要审就在评论里 \`@M9ABot\`（\`issue_comment\` 在 base 仓库执行，secret 是齐的），或手动派发 Bot workflow（number=$target、kind=pr）。" >> "$GITHUB_STEP_SUMMARY"
+                  echo "To request a review, comment \`@M9ABot\` in the PR (\`issue_comment\` runs in the base repository, where the secrets are), or dispatch the Bot workflow manually (number=$target, kind=pr)." >> "$GITHUB_STEP_SUMMARY"
+                fi
               fi
               ;;
           esac
@@ -122,15 +171,76 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "target=$target" >> "$GITHUB_OUTPUT"
           echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "comment=$comment" >> "$GITHUB_OUTPUT"
           echo "manual=$manual" >> "$GITHUB_OUTPUT"
-          echo "event=$GITHUB_EVENT_NAME target=$target kind=$kind run=$run manual=$manual"
+          echo "event=$GITHUB_EVENT_NAME target=$target kind=$kind run=$run manual=$manual comment=${comment:-<none>}"
+
+  # 每次真的开跑前先回一个 👀。分析最长跑 45 分钟，这期间提问者唯一的反馈就是「有没有人理我」——
+  # reaction 是这个信号最便宜的载体：不发通知、不占评论、不需要谁来读。
+  #
+  # 点在哪：被召唤时点在那条评论上（那是人的提问处）；自动触发（新 bug 被分析、同仓库 PR 被审查）与手动
+  # 派发点的是 issue / PR 本体 —— 那条路上没有「对应的评论」，但一样有人在等。PR 号就是 issue 号，
+  # 本体走的是 `issues/{number}/reactions`。
+  #
+  # 单独一个 job，不塞进 `gate`：gate 是刻意保持只读的决策层（见那边的 permissions），而 reaction 也是
+  # 一次写。也不塞进 `analyze`：那一侧读的是不可信内容，至今没有任何写 GitHub 的途径。
+  #
+  # 与 analyze 并行（都只依赖 gate），开跑就点，不等分析。不 checkout：这一侧不需要仓库里的任何东西，
+  # 于是 PR 里也没有任何内容能在这里被执行。
+  #
+  # 失败就让它红着，不设 `continue-on-error`：点不上就是没点上，静默比一条红叉更糟。analyze / post 都
+  # 不依赖这个 job，一次失败的回执不会拖住结论的发布。
+  ack:
+    name: Acknowledge
+    needs: gate
+    # 只要这次真开跑就点。`run=false` 的那些路（草稿 PR、fork PR、bot 提的 PR、没 @ 到 bot 的评论）
+    # 什么都不做，在那上面点回执等于谎报。
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # 两个都要：文档把这两个端点都记成 `issues: write` 就够，而 GitHub 的 scope 检查把 PR 上的
+      # issue comment 当成 PR 资源，只带 issues: write 时对 PR 会 403。签 token 那步请求同一组，
+      # App 自己两个权限都已配置（与 `post` 是同一个 App）。
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ vars.BOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          permission-issues: write
+          permission-pull-requests: write
+      - name: React to the target
+        env:
+          # 用 App 的身份而不是 GITHUB_TOKEN：被召唤的是 `@M9ABot`，回执也该是它 ——
+          # GITHUB_TOKEN 点出来的是 `github-actions[bot]`，一个提问者不认识的账号。
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          COMMENT: ${{ needs.gate.outputs.comment }}
+          TARGET: ${{ needs.gate.outputs.target }}
+        run: |
+          set -euo pipefail
+          # 召唤 → 那条评论；其余 → issue / PR 本体。
+          if [ -n "$COMMENT" ]; then
+            subject="issues/comments/$COMMENT"
+          else
+            subject="issues/$TARGET"
+          fi
+          # 同一个 reaction 重复点不报错（200 = 已经点过），所以 PR 每次推送、重跑都不必自己去重。
+          gh api -X POST "repos/$GITHUB_REPOSITORY/$subject/reactions" -f content=eyes
 
   analyze:
     name: Analyze
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 真正给分析定预算的是 Analyze 一步里的 `budget`，这一条只是兜底。job 级超时记录成
+    # `cancelled`，而 `post` 的 if 把 `cancelled` 排除在外（那是「被同号更新的一轮顶掉」的语义，拿它
+    # 发通知会误伤），所以预算必须在步内收口 —— 见那一步。留 50 是给它自己前置安装步骤的余量，
+    # 改 `budget` 时要连这里一起调大。
+    timeout-minutes: 50
     # 并发放在这个 job 上，**不放 workflow 级** —— 那是 Sentry 在 PR #957 上指出的一条真 bug：
     # workflow 级的组会让「任意一条普通评论」起的运行也进来。它 gate 判成 run=false，自己什么都不做，
     # 却因为 `cancel-in-progress` 把正在跑的那一轮掐掉，于是那次召唤被静默丢弃。
@@ -170,16 +280,18 @@ jobs:
       # 定位修复 commit、进而得出「升级到 >= x」，都依赖那个区间。实测：14 s / 188 MB，对比 3.5 s / 26 MB。
       #
       # 工作树**刻意留在默认分支**，不切成 PR head。这份工作树里有三样东西是被执行的：`setup.json` 决定
-      # npm 装什么（postinstall 就是任意代码）、`dsh-patch.yml` 决定 provider 指向哪（能带走
-      # COMMAND_CODE_API_KEY）、`prompt.md` 直接就是 agent 的指令。而 `@M9ABot` 召唤那条路没有身份门槛，
+      # npm 装什么（postinstall 就是任意代码）、`render-dsh-patch.mjs` 决定 provider 指向哪（能带走
+      # BOT_LLM_API_KEY）、`prompt.md` 直接就是 agent 的指令。而 `@M9ABot` 召唤那条路没有身份门槛，
       # 谁都能在自己的 fork PR 里改掉这三个文件再召唤 —— 切成 head 等于把执行路径交给对方。PR 的内容
-      # 只以 ref 的形式取进来，见下面那步。
+      # 只以 ref 的形式取进来，见下面那步。`pull_request_target` 那条路更吃这条纪律：那个触发器自带
+      # secret，一旦允许切到 PR head，等于把 secret 直接交给 fork。
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       # PR 的 head 取成 ref 而不是工作树：`git diff` 直接可用，而上面那三个文件仍是默认分支的版本。
-      # 自动（pull_request）、手动召唤、fork 三条路都靠这一步，`git fetch pull/<n>/head` 对三者同样成立。
+      # 三条路（同仓库自动 `pull_request`、fork 自动 `pull_request_target`、手动召唤）都靠这一步，
+      # `git fetch pull/<n>/head` 对三者同样成立 —— `refs/pull/<n>/head` 在 base 仓库里对 fork 也在。
       - name: Fetch the pull request head
         if: needs.gate.outputs.kind == 'pr'
         run: |
@@ -210,9 +322,8 @@ jobs:
           # 凭证真的落进了 `~/.config/gh` —— 而 agent 靠的正是后者。摘掉之后它才是在验证这件事。
           env -u GH_TOKEN gh auth status
 
-      # npm 是这个 job 唯一需要的包管理器。全新的 headless profile 只有 76 KB，自身不声明任何 bundle
-      # 依赖；dsh 只在确实有东西要装时才去调包管理器 —— 实测首次启动，PATH 里有 pnpm 时 13.6 s，
-      # 没有时 3.3 s。
+      # 工具链本身用 npm 全局安装。headless profile 上的 bundle（Exa 搜索）要靠 `dsh plugin add`，
+      # 那一步会转发给 pnpm —— 所以 `install-toolchain.sh` 把 pnpm 也放进同一个 prefix。
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -227,10 +338,12 @@ jobs:
       #
       # 版本解析和缓存键都交给 `tools/bot/resolve-packages.sh`：`.github/workflows/bot-cache.yml` 必须
       # 算出逐字节相同的键，各写一遍就等于把「一处格式不一致」变成常态，而那种失败是静默的。
+      # `RESOLVE_PLUGINS=1` 只给 Analyze：warm 不装插件，也不该让插件的 `npm view` 拖垮 cache_key。
       - name: Resolve packages
         id: pkgs
         env:
           SETUP_HASH: ${{ hashFiles('tools/bot/setup.json') }}
+          RESOLVE_PLUGINS: "1"
         run: bash tools/bot/resolve-packages.sh
 
       # 有两样东西会让缓存树失效，原因各不相同。配置哈希：改名或删包会在 bin 里留下残留，下一次安装会
@@ -248,8 +361,9 @@ jobs:
       # zstd 压缩后的归档，不等于这棵树在磁盘上的大小，别拿 `du` 去对。命中缓存时 `Install toolchain`
       # 只剩版本检查（0.1 s）—— 那 0.1 s 成为常态的前提，正是有人先把 `~/.npm-global` 填进缓存。
       #
-      # 不缓存 `$DSH_HOME/profiles/headless`：76 KB、首启动 3.3 s 就能重建，而 warm 那个 job 里没有模型
-      # 凭证，不该为了这点体积让它把 dsh 整个跑一遍。
+      # 不缓存 `$DSH_HOME/profiles/headless`：profile 在工作树里，每次 checkout 都是空的；
+      # Exa 插件只是一个小包，每次 `dsh plugin add` 比重开一条 cache 划算。warm 那个 job 里也没有
+      # 模型凭证，不该为了这点体积让它把 dsh 整个跑一遍。
       - uses: actions/cache/restore@v6
         with:
           path: ~/.npm-global
@@ -257,6 +371,12 @@ jobs:
 
       - name: Install toolchain
         run: bash tools/bot/install-toolchain.sh
+
+      # 声明在 tools/bot/setup.json 的 `plugins`。必须在 Analyze 之前装进 headless profile，
+      # 否则 `web_search` 仍走 base 默认的 DeepSeek Search API —— 这个 job 没有 DEEPSEEK_API_KEY，
+      # 搜会直接不可用。版本来自上面 resolve 写下的 versions.txt，不按 `latest` 再解析一次。
+      - name: Install profile plugins
+        run: bash tools/bot/install-plugins.sh
 
       # agent 能拿到哪些 skill 由 tools/bot/setup.json 决定，每个来源都要声明它的 skill 怎么落地：
       # `committed` 已经在本仓库里，`package` 随某个 npm 包发布、由该包自己的 CLI 安装，`skills-cli`
@@ -344,9 +464,10 @@ jobs:
           # `head_sha` 就是最后一颗真正分析过的提交。
           #
           # 只认「那次运行的 `Analyze` job 真的跑成功过」，不能只看运行结论：`gate` 是唯一没有 `if` 的
-          # job，**任何触发都会执行并成功**，而 `run=false` 时（草稿 PR、fork PR、bot 提的 PR）`analyze`
-          # 被挡成 skipped —— 「success + skipped」的运行结论仍然是 `success`。把那种运行的 head_sha 当
-          # 基准，会让草稿转正式、以及 fork PR 被召唤时增量为空，整个 PR 一次都不审。
+          # job，**任何触发都会执行并成功**，而 `run=false` 时（草稿 PR、让位的那条 `pull_request` /
+          # `pull_request_target`）`analyze` 被挡成 skipped —— 「success + skipped」的运行结论仍然是
+          # `success`。把那种运行的 head_sha 当基准，会让草稿转正式、以及 fork PR 推了新提交再被召唤时
+          # 增量为空，整个 PR 一次都不审。
           #
           # 逐个候选查 analyze 的结论，取第一个真跑成功的。取消 / 失败的运行也不是基准 —— 那些提交必须
           # 重来，失败能自愈靠的就是这个。
@@ -385,11 +506,26 @@ jobs:
           fi
           echo "our open threads: $(jq 'length' "$ANALYSIS_DIR/open-threads.json" 2>/dev/null || echo '?')"
 
+      # provider 与模型整段来自 Settings → Secrets and variables → Actions 的 `BOT_LLM_CONFIG`
+      # （整段 provider 配置 JSON；放 Secret 可多行粘贴、设置页也不明文显示，取不到再回落到 Variable）。
+      # 仓库里不保存任何 provider 配置：裸 IP 中转站只写在设置里。没配时这一步直接报错。
+      # 渲染产物放 `$RUNNER_TEMP`，不落进工作树。
+      - name: Render the provider patch
+        env:
+          BOT_LLM_CONFIG: ${{ secrets.BOT_LLM_CONFIG || vars.BOT_LLM_CONFIG }}
+        run: |
+          set -euo pipefail
+          node tools/bot/render-dsh-patch.mjs "$RUNNER_TEMP/dsh-patch.yml"
+
       - name: Analyze
         env:
-          # 模型由 tools/bot/dsh-patch.yml 选定，那里把 command-code provider 指向这个环境变量名。
-          # 换 key 是改 Settings，不需要提交。
-          COMMAND_CODE_API_KEY: ${{ secrets.COMMAND_CODE_API_KEY }}
+          # provider/模型已由上面渲染进补丁；密钥统一走 `BOT_LLM_API_KEY`（secret 侧优先取同名，
+          # 兼容旧的 `COMMAND_CODE_API_KEY`）。换 key 是改 Settings 的 secret，不需要提交。
+          BOT_LLM_API_KEY: ${{ secrets.BOT_LLM_API_KEY || secrets.COMMAND_CODE_API_KEY }}
+          # Exa 官方 API 的 key。没配就走插件的免 key 公共通道（`mode: auto`）；配了更稳，不怕限流。
+          # 插件从进程环境读这个名字（默认 `apiKeyEnv`），不经过 agent 的 shell —— dsh-shell-env
+          # 不会把它漏进 bash。
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
         run: |
           set -euo pipefail
           mkdir -p "$ANALYSIS_DIR"
@@ -397,12 +533,33 @@ jobs:
           # 在步骤开始时就打开了 fd，agent 又在运行中改这个文件），谁后写谁赢 —— 而且它会让「沉默」失效，
           # 因为 dsh 的回复总会把 answer.md 填上。分开之后 answer.md 恰好是 agent 选择留下的全部内容：
           # 空 = 没什么值得说的。
-          dsh --profile headless --patch tools/bot/dsh-patch.yml - < tools/bot/prompt.md \
+          #
+          # 预算在这里自己收口（`$budget`），不留给 job 级 `timeout-minutes`：后者记录成
+          # `cancelled`，而 `post` 的 if 恰好排除 `cancelled`（见上面 job 那处注释），于是超时的运行
+          # **完全静默**。run 38742593402 就是这么没的：133 步、10.8M cache-read 烧在取不到的网盘日志上，
+          # `answer.md` 空，issue 只剩一个永远不变的 👀。
+          # `timeout` 的 124/137 是一次普通失败，会走 `post` 里那条已经写好的失败通知。
+          #
+          # **这个数不能给模型看到**，所以它是本 shell 的局部变量而不是 job env —— 实测 agent 在 step 1
+          # 就能 `echo "$TARGET"` 取到 job env 的值，写进 env 等于把数字递过去。
+          # 不给它看的理由是行为：模型一旦读到预算，就会拿它当借口跳过可选的核对 —— 实测 40102504952
+          # 连续三次决定去读 `maallmwiki`，又三次以「Time budget 45 min」为由放弃，最后改成「这条断言不写」。
+          # 预算该由外面收口，模型只需要把活干完。改预算就改这一行。
+          budget=45m
+          set +e
+          timeout --signal=TERM --kill-after=30 "$budget" \
+            dsh --profile headless --patch "$RUNNER_TEMP/dsh-patch.yml" - < tools/bot/prompt.md \
             > "$ANALYSIS_DIR/agent.out" 2> "$ANALYSIS_DIR/agent.stderr"
+          status=$?
+          set -e
           echo "--- agent stdout (tail) ---"
           tail -n 10 "$ANALYSIS_DIR/agent.out" || true
           echo "--- agent stderr (tail) ---"
           tail -n 40 "$ANALYSIS_DIR/agent.stderr" || true
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::the analysis hit its ${budget} budget without finishing"
+          fi
+          exit "$status"
 
       # 发布前仍设关卡的是 review 的载荷形状。Issue 分析原样发出：MEK 的证据纪律活在 agent 读的 Skill
       # 里，而在这里数证据 ID 是个很差的代理指标 —— 它的失效形态是「什么都不发」，比它想防的那段话更糟。
@@ -453,8 +610,24 @@ jobs:
       #
       # 会话日志一并带走：它是唯一记录 agent 每一步做了什么的地方（工具调用、结果、用量），
       # 而 `agent.stderr` 只有推理文本。
-      - uses: actions/upload-artifact@v7
+      #
+      # upload-artifact 默认跟随符号链接，会把链接目标的字节写进归档。agent 能写
+      # `$ANALYSIS_DIR`，可以链到仓库外的文件；post 下载到的是普通文件，后缀/大小检查
+      # 看不出原位置，随后会把通过检查的图推到公开仓库。这里只删链接本身，不动目标。
+      - name: Drop symbolic links from the bot output
+        id: drop-symlinks
         if: always()
+        run: |
+          set -euo pipefail
+          for dir in "$ANALYSIS_DIR" "$DSH_HOME/sessions"; do
+            if [ -d "$dir" ]; then
+              find "$dir" -type l -delete
+            fi
+          done
+
+      - uses: actions/upload-artifact@v7
+        # 清理失败就不要把还在的符号链接跟进归档。分析本身失败、清理成功时仍上传诊断日志。
+        if: always() && steps.drop-symlinks.outcome == 'success'
         with:
           name: bot-output
           path: |
@@ -492,9 +665,14 @@ jobs:
       # 这里**不**指定 ref，保持 checkout 的默认行为。曾经想显式检出默认分支，好让这个 job 执行的
       # `tools/bot/*`（`review-lines.awk`、`open-threads.sh`）不是 PR 能改的那份 —— 但那既没用也有害：
       # `pull_request` 事件下 workflow 文件本身就取自 merge ref，同仓库 PR 的作者本来就控制着整条流程，
-      # 只挡住 checkout 不构成屏障；而 `issue_comment`（fork 那条路）下 checkout 本来就是默认分支，改动
-      # 在那里是 no-op。有害的部分是它连新的 `tools/bot/*` 都拿不到 —— 文件还没合并进默认分支。
+      # 只挡住 checkout 不构成屏障；而 `issue_comment` 与 `pull_request_target` 下 checkout 本来就是默认
+      # 分支，改动在那里是 no-op。有害的部分是它连新的 `tools/bot/*` 都拿不到 —— 文件还没合并进默认分支。
       - uses: actions/checkout@v7
+        with:
+          # 默认会把 GITHUB_TOKEN 写进 git 配置（这份 job token 只有 contents: read）。
+          # 证据图由 publish-evidence.sh 用 App installation token 推隐藏 ref，不要让那份只读
+          # header 掺进 git push。
+          persist-credentials: false
 
       # installation token 一小时后过期，而分析允许跑得比这更久。只在负责发帖的 job 里现签，token 的
       # 寿命就与 agent 跑了多久无关。
@@ -507,14 +685,18 @@ jobs:
           permission-pull-requests: write
           # `resolveReviewThread` 对 App installation token 要求 `contents: write`：只给
           # `pull-requests: write` 会拿到 `Resource not accessible by integration`（实测同一个 thread
-          # 用维护者 token 能收、用 App token 不能）。
+          # 用维护者 token 能收、用 App token 不能）。证据截图也用它：installation token 打不了
+          # user-attachments 上传端点（cli/cli#14309），只能把图推到 `refs/bot-evidence/<sha>`。
           #
           # 这个权限同时覆盖 commits / branches / releases / merges —— 也就是 bot 能发版。维护者知情
-          # 并选择接受：自动收起已修意见要它，而 App 这条路没有更窄的替代（细粒度 PAT 可以只给
+          # 并选择接受：自动收起已修意见和发图都要它，而 App 这条路没有更窄的替代（细粒度 PAT 可以只给
           # pull requests，代价是另一个会过期的 secret）。
           #
-          # 所以防线在别处：`gate` 只放行本仓库自己的 PR（同仓库 PR 的作者本来就能改这个 workflow
-          # 文件），并且 **App 不应出现在 main 的绕过名单里** —— 否则这里等于给协作者开了直接推送。
+          # 所以防线在别处，而且已经不是「`gate` 只放行本仓库自己的 PR」了 —— `pull_request_target` 之后
+          # fork 的 PR 也自动进 `gate`。现在挡住这条权限的是：同仓库 PR 的作者本来就能改这个 workflow
+          # 文件（挡住 checkout 不构成屏障），而 fork 那条路的 workflow 与工作树都取自默认分支、PR 内容
+          # 只以 ref 的形式被读，且签 token 的 `post` 既不跑 agent 也不执行 PR 里的东西。另外
+          # **App 不应出现在 main 的绕过名单里** —— 否则这里等于给协作者开了直接推送。
           permission-contents: write
 
       # 下载到 workspace 而不是 `$ANALYSIS_DIR`：`upload-artifact` 在有两个及以上 `path` 时，会把
@@ -602,8 +784,88 @@ jobs:
             exit 0
           fi
 
+          # 正文里的证据图片交给 tools/bot/answer-evidence.awk 解析：inline 图片与 reference-style
+          # 定义都认，围栏代码块跳过，按出现顺序去重 —— `refs` 是待推送的清单，`plain` 是降级副本。
+          #
+          # 任何发不出图的路径都改发 `plain`：公开评论或 review 里不会留 `./evidence/...` 这种断图。
+          plain="$RUNNER_TEMP/answer-plain.md"
+          refs="$RUNNER_TEMP/evidence-refs.txt"
+          plain_rc=0
+          LC_ALL=C awk -v mode=plain -f tools/bot/answer-evidence.awk "$answer" > "$plain" \
+            || plain_rc=$?
+          refs_rc=0
+          refs_err="$(LC_ALL=C awk -v mode=refs -f tools/bot/answer-evidence.awk "$answer" 2>&1 > "$refs")" \
+            || refs_rc=$?
+          if [ -n "$refs_err" ]; then echo "$refs_err"; fi
+          # `plain` 退出 4 = 降级完仍剩下认不出的证据引用（那些残行已经被它丢掉）。这一轮同样不发图。
+          if [ "$plain_rc" -ne 0 ]; then
+            echo "::warning::answer.md still points at evidence/ outside inline images; those lines were dropped"
+          fi
+
+          # GitHub App installation token 打 user-attachments 上传端点是 404（cli/cli#14309），
+          # `gh --attach` 走不通。改把图做成孤立 commit 推到 `refs/bot-evidence/<sha>`（不在
+          # refs/heads 下：普通 clone 不会带上，也不会触发 push workflow），再把正文里的相对路径
+          # 改写成 `https://github.com/<repo>/raw/<sha>/…` —— GitHub 会当图片渲染。
+          #
+          # 校验按「全有或全无」：只要有一张对不上（路径逃逸、后缀不是图、文件不在、超过 2 MiB），
+          # 或者超过 prompt 允许的 3 张，这一轮就一张都不发、整篇走 `plain`。推送失败同样降级 ——
+          # 附图是结论的补充，不值得让一条分析因为传图失败而发不出去。
+          body="$plain"
+          files=()
+          skipped=""
+          if [ "$refs_rc" -ne 0 ]; then
+            skipped="could not parse the image references out of answer.md (awk exit $refs_rc)"
+          elif [ "$plain_rc" -ne 0 ]; then
+            skipped="answer.md still points at evidence/ outside inline images"
+          fi
+          while IFS= read -r ref && [ -z "$skipped" ]; do
+            case "$ref" in
+              "") continue ;;
+              *..*)
+                skipped="$ref escapes the analysis directory"
+                continue
+                ;;
+            esac
+            case "${ref##*.}" in
+              png | jpg | jpeg | webp | gif) ;;
+              *)
+                skipped="$ref is not a png/jpg/webp/gif"
+                continue
+                ;;
+            esac
+            path="$ANALYSIS_DIR/$ref"
+            if [ -L "$path" ]; then
+              skipped="$ref is a symbolic link"
+              continue
+            fi
+            if [ ! -f "$path" ]; then
+              skipped="$ref is referenced by answer.md but not in the analysis directory"
+              continue
+            fi
+            if [ "$(wc -c < "$path")" -gt 2097152 ]; then
+              skipped="$ref is larger than 2 MiB"
+              continue
+            fi
+            files+=("$ref")
+          done < "$refs"
+
+          images=${#files[@]}
+          if [ -n "$skipped" ]; then
+            echo "::warning::posting without evidence images: $skipped"
+            images=0
+          elif [ "$images" -gt 3 ]; then
+            echo "::warning::answer.md references $images evidence images, more than the 3 the prompt allows; posting without them"
+            images=0
+          elif [ "$images" -gt 0 ]; then
+            # 推送 / 探活 / 改写在 rewrite-evidence-body.sh 里：成功才换 urls 正文，
+            # 任何一步失败都仍用 plain。那段判定有测试，不再写进这份 job 脚本。
+            body="$(bash tools/bot/rewrite-evidence-body.sh \
+              "$ANALYSIS_DIR" "$answer" "$plain" "$RUNNER_TEMP/answer-urls.md" \
+              "${files[@]}")"
+          fi
+
           if [ "$KIND" != "pr" ]; then
-            gh issue comment "$TARGET" --body-file "$answer"
+            gh issue comment "$TARGET" --body-file "$body"
             exit 0
           fi
 
@@ -632,12 +894,12 @@ jobs:
             echo "::warning::every proposed inline comment was outside the diff"
           fi
 
-          jq -n --rawfile body "$answer" --slurpfile c "$RUNNER_TEMP/comments.json" \
+          jq -n --rawfile body "$body" --slurpfile c "$RUNNER_TEMP/comments.json" \
             '{event: "COMMENT", body: $body, comments: $c[0].comments}' > "$RUNNER_TEMP/review.json"
 
           if ! gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$TARGET/reviews" --input "$RUNNER_TEMP/review.json"; then
             echo "::warning::review rejected with inline comments, retrying as a summary-only review"
-            jq -n --rawfile body "$answer" '{event: "COMMENT", body: $body, comments: []}' \
+            jq -n --rawfile body "$body" '{event: "COMMENT", body: $body, comments: []}' \
               > "$RUNNER_TEMP/review.json"
             gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$TARGET/reviews" --input "$RUNNER_TEMP/review.json"
           fi

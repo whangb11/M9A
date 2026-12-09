@@ -8,7 +8,8 @@
   货币）才需要在本目录写 `name`。不在仓库页的材料写 "source": "character"，
   改从角色升级页读取，不需要仓库图标。
 - 新增关卡族：先按 combat pipeline 既有结构补 ResourceChapter_<族> 入口节点与识别模板，
-  再登记到本模块 STAGE_FAMILIES。
+  再登记到本模块 STAGE_FAMILIES。资源关卡族默认 `legacy=False`，**不参与旧「均衡取最少」
+  流程**（洞悉本正因此天然被排除）；要让新族进旧流程，登记时显式写 `legacy=True`。
 
 维护清单见 docs/zh_cn/develop/depot-catalog.md；tests/test_depot_maintain.py 会核对本目录
 登记的材料图标、章节模板与入口节点是否齐全。
@@ -22,9 +23,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-CATALOG_PATH = Path("data/combat/balanced_farming.json")
+from .runtime_paths import get_runtime_paths
+
+CATALOG_REL_PATH = "data/combat/balanced_farming.json"
 # 材料显示名的单一来源（仓库扫描与日志着色也读它）；目录条目只在不在表里时写自己的 name
-ITEMS_PATH = Path("data/combat/items.json")
+ITEMS_REL_PATH = "data/combat/items.json"
+
+
+def _resolve(rel: str) -> Path:
+    """数据文件从包内只读 data/ 读取。"""
+    return get_runtime_paths().resolve(rel)
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,10 @@ class FamilySpec:
     entry_node: str
     label: str
     templates: tuple[str, ...] = ()
+    # 该关卡族是否参与旧「均衡取最少」流程（`BalancedFarmingAnalyze`）—— 这是**产品策略**，
+    # 不是族的固有性质。**默认 False：新增关卡族必须显式置 True 才会被旧流程刷取**，
+    # 免得将来出现「体力贵但不是洞悉本」的族被默默纳入均衡（洞悉本正因此天然被排除）。
+    legacy: bool = False
 
 
 # 资源关卡族：族代码 → 关卡入口节点与识别模板（templates 为空表示该族用 OCR 识别章节标签）。
@@ -106,6 +118,11 @@ class MaterialStage:
             return (MAIN_STORY_ENTRY_TEMPLATE.format(chapter=self.chapter),)
         return STAGE_FAMILIES[self.family].templates
 
+    @property
+    def is_legacy_farmable(self) -> bool:
+        """是否参与旧「均衡取最少」流程（主线没有 family，恒为 True）。"""
+        return self.family is None or STAGE_FAMILIES[self.family].legacy
+
 
 @dataclass(frozen=True)
 class MaterialEntry:
@@ -145,8 +162,9 @@ def parse_stage_code(code: str) -> MaterialStage:
     return MaterialStage(code=code, chapter=chapter, stage_no=stage_no, family=chapter)
 
 
-def load_item_names(path: Path = ITEMS_PATH) -> dict[str, str]:
+def load_item_names(path: Path | None = None) -> dict[str, str]:
     """读取 items.json 的材料名（id → 名称）；文件缺失/损坏/结构不符时返回空表。"""
+    path = path if path is not None else _resolve(ITEMS_REL_PATH)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -168,7 +186,7 @@ def load_item_names(path: Path = ITEMS_PATH) -> dict[str, str]:
 def build_catalog(
     raw: Any,
     *,
-    source: str = str(CATALOG_PATH),
+    source: str = CATALOG_REL_PATH,
     names: Mapping[str, str] | None = None,
 ) -> dict[str, MaterialEntry]:
     """校验并构建目录；一次性报出全部问题，便于维护时逐条修。
@@ -192,8 +210,10 @@ def build_catalog(
     return catalog
 
 
-def load_catalog(path: Path = CATALOG_PATH, *, names_path: Path = ITEMS_PATH) -> dict[str, MaterialEntry]:
+def load_catalog(path: Path | None = None, *, names_path: Path | None = None) -> dict[str, MaterialEntry]:
     """读取材料目录（名称回退到 items.json）；文件缺失或内容非法时抛 CatalogError。"""
+    path = path if path is not None else _resolve(CATALOG_REL_PATH)
+    names_path = names_path if names_path is not None else _resolve(ITEMS_REL_PATH)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
@@ -240,7 +260,7 @@ def _build_entry(item_id: str, entry: Any, names: Mapping[str, str]) -> Material
         # 名称默认来自 items.json（单一来源），只有不在表里的材料才需要在目录里写
         name = names.get(item_id, "")
     if not name:
-        raise CatalogError(f"{item_id}: name 缺失或为空，且 {ITEMS_PATH.as_posix()} 里没有该材料")
+        raise CatalogError(f"{item_id}: name 缺失或为空，且 {ITEMS_REL_PATH} 里没有该材料")
 
     stage_code = entry.get("stage")
     if not isinstance(stage_code, str) or not stage_code.strip():
